@@ -1,4 +1,5 @@
-"""真实中毒模板、持续战斗和 V 优先级的离线回归验证。"""
+"""减益图标与 V 优先级的离线回归验证。"""
+from base64 import b64encode
 import json
 import queue
 import tempfile
@@ -13,7 +14,7 @@ import numpy as np
 
 from wow_assistant.combat.worker import CombatWorker
 from wow_assistant.ui.app import CombatApp
-from wow_assistant.vision.poison import CleansePolicy, PoisonDetector, PoisonHit, POISON_TEMPLATES
+from wow_assistant.vision.poison import CleansePolicy, PoisonDetector, PoisonHit, POISON_TEMPLATES, load_debuff_icons
 
 
 def scene(index=0, size=34, x=70):
@@ -42,6 +43,24 @@ class PoisonTests(unittest.TestCase):
         self.assertIsNone(detector.find(np.zeros((75, 240, 3), np.uint8)))
         self.assertIsNone(detector.find(np.full((75, 240, 3), (5, 180, 15), np.uint8)))
 
+    def test_multiple_custom_icons_remain_distinct_after_reload(self):
+        rng = np.random.default_rng(25)
+        images = {name: rng.integers(0, 255, (size, size, 3), dtype=np.uint8)
+                  for name, size in (("减益甲", 30), ("减益乙", 43))}
+        saved = {name: b64encode(cv2.imencode(".png", image)[1]).decode("ascii") for name, image in images.items()}
+        saved["无效图标"] = "???"
+        loaded, errors = load_debuff_icons(json.loads(json.dumps(saved)))
+        self.assertEqual(set(loaded), set(images))
+        self.assertEqual(len(errors), 1)
+        detector = PoisonDetector(34, custom_icons=loaded)
+        for name, image in images.items():
+            for x in (24, 130):
+                frame = np.zeros((65, 195, 3), np.uint8)
+                size = image.shape[0]
+                frame[10:10+size, x:x+size] = image
+                self.assertEqual(detector.find(frame).name, name)
+        self.assertEqual(detector.find(scene()).name, "poison_1")
+
     def test_cleanse_immediately_rechecks_after_gcd_only_while_poison_remains(self):
         policy = CleansePolicy()
         hit = PoisonHit("poison_1", 1, 34)
@@ -68,6 +87,8 @@ class PoisonTests(unittest.TestCase):
         app.root, app.stop, app.monitor_status, app.status = Mock(), Mock(), Mock(), Mock()
         app.selecting = False
         app.poison_region = app.poison_icon_size = None
+        png = POISON_TEMPLATES[0].read_bytes()
+        app.debuff_icons = {"自定义减益": png}
         app.target_frame = None
         app.seal_setup, app.dance_enabled = {}, threading.Event()
         app.protection, app.protection_enabled = Mock(), threading.Event()
@@ -97,11 +118,14 @@ class PoisonTests(unittest.TestCase):
                 saved = json.loads(config.read_text(encoding="utf-8"))
                 self.assertEqual(saved["poison_region"], rect)
                 self.assertEqual(saved["strike_region"], app.region)
+                self.assertIn("自定义减益", saved["debuff_icons"])
                 self.assertNotIn("stop_on_error", saved)
                 app.poison_region = app.poison_icon_size = None
+                app.debuff_icons = {}
                 app.load()
                 self.assertEqual(app.poison_region, rect)
                 self.assertIsNotNone(app.poison_icon_size)
+                self.assertEqual(app.debuff_icons, {"自定义减益": png})
 
 
 class WorkerTests(unittest.TestCase):
@@ -115,8 +139,9 @@ class WorkerTests(unittest.TestCase):
         cancel.wait = wait
         def foreground():
             return 456 if change_focus and clock[0] < 1 else 123
-        def send(key, hwnd, token):
+        def send(key, hwnd, token, *, require_ch9329=False):
             self.assertEqual(foreground(), 123)
+            self.assertEqual(require_ch9329, key == "V")
             sent.append((clock[0], key))
             return True
         native = SimpleNamespace(foreground=foreground, modifiers_down=lambda: False, send=send)
@@ -133,7 +158,7 @@ class WorkerTests(unittest.TestCase):
         for key in ("strike", "judgment"):
             options[key+"_region"], options[key+"_reference"] = rect.copy(), object()
         detector = Mock()
-        detector.find.side_effect = lambda frame: PoisonHit("poison_1", 1, 34) if clock[0] < .5 else None
+        detector.find.side_effect = lambda frame: PoisonHit("自定义减益", 1, 34) if clock[0] < .5 else None
         if poisoned:
             options.update(poison_region=rect.copy(), poison_icon_size=34)
         events = queue.Queue()

@@ -1,9 +1,56 @@
-"""在已校验的减益栏内查找中毒图标；模板列表可继续扩展。"""
+"""在已校验的减益栏内查找已配置的减益图标。"""
 
+from base64 import b64decode
 from dataclasses import dataclass
 from ..paths import asset_path
 
 POISON_TEMPLATES = (asset_path("poison_1.png"), asset_path("poison_2.png"))
+BUILTIN_ICONS = dict(poison_1="内置中毒 1", poison_2="内置中毒 2")
+
+
+def validate_debuff_icon(frame):
+    import cv2
+
+    if frame is None:
+        raise ValueError("无法读取减益图标")
+    height, width = frame.shape[:2]
+    if min(height, width) < 16 or max(height, width) > 128 or min(height, width) / max(height, width) < .8:
+        raise ValueError("请框选一个完整、近似正方形的减益图标（16～128 像素）")
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    vertical, horizontal = height // 8, width // 8
+    if gray[vertical:-vertical, horizontal:-horizontal].std() < 8:
+        raise ValueError("图标缺少可识别的纹理，请重新框选")
+
+
+def decode_debuff_icon(png):
+    import cv2
+    import numpy as np
+
+    return cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR) if png else None
+
+
+def load_debuff_icons(value):
+    import cv2
+
+    if not isinstance(value, dict):
+        return {}, ["减益图标配置格式错误"]
+    icons, errors = {}, []
+    names = {name.casefold() for name in (*BUILTIN_ICONS, *BUILTIN_ICONS.values())}
+    for name, encoded in value.items():
+        try:
+            if not name.strip() or len(name) > 40 or name.casefold() in names:
+                raise ValueError("名称为空、过长或重复")
+            if not isinstance(encoded, str) or len(encoded) > 90_000:
+                raise ValueError("图标数据无效")
+            png = b64decode(encoded, validate=True)
+            if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError("图标数据须为 PNG")
+            validate_debuff_icon(decode_debuff_icon(png))
+            icons[name] = png
+            names.add(name.casefold())
+        except (ValueError, cv2.error) as exc:
+            errors.append(f"{name} · {exc}")
+    return icons, errors
 
 
 @dataclass
@@ -14,22 +61,29 @@ class PoisonHit:
 
 
 class PoisonDetector:
-    def __init__(self, icon_size=None, paths=POISON_TEMPLATES):
+    def __init__(self, icon_size=None, paths=POISON_TEMPLATES, *, custom_icons=None):
         import cv2
-        import numpy as np
 
         self.templates = []
-        sizes = range(20, 65, 2) if icon_size is None else range(max(16, icon_size-2), icon_size+3, 2)
-        for path in paths:
-            reference = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+        base_sizes = range(20, 65, 2) if icon_size is None else range(max(16, icon_size-2), icon_size+3, 2)
+        references = {path.stem: path.read_bytes() for path in paths}
+        references.update(custom_icons or {})
+        for name, png in references.items():
+            reference = decode_debuff_icon(png)
             if reference is None or min(reference.shape[:2]) < 12:
-                raise ValueError(f"中毒模板无效：{path.name}")
+                raise ValueError(f"减益模板无效：{name}")
+            sizes = set(base_sizes)
+            if custom_icons and name in custom_icons:
+                native_size = round(sum(reference.shape[:2]) / 2)
+                sizes.update(size for size in (native_size-2, native_size, native_size+2) if 16 <= size <= 128)
             for size in sizes:
                 image = cv2.resize(reference, (size, size), interpolation=cv2.INTER_AREA)
                 # 不比较外边框、光点和倒计时文字，保留图标主体纹理。
                 margin = max(2, round(size*0.12))
                 image = image[margin:-margin, margin:-margin]
-                self.templates.append((path.stem, size, image, cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)))
+                needle = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+                if needle.std() >= 5:
+                    self.templates.append((name, size, image, needle))
 
     def find(self, frame):
         import cv2
@@ -53,7 +107,7 @@ class PoisonDetector:
 
 
 class CleansePolicy:
-    """出现即净化，仍中毒则在公共冷却后复查重试；无图标不发 V。"""
+    """出现配置的图标即净化，公共冷却后按识别结果复查。"""
     def __init__(self):
         self.last_sent = -float("inf")
         self.block_until = 0.0

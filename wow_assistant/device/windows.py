@@ -269,10 +269,10 @@ class WindowsInput:
         return (not cancel.is_set() and self.foreground() == hwnd
                 and not self.modifiers_down() and not (self.api.GetAsyncKeyState(vk) & 0x8000))
 
-    def send(self, key, hwnd, cancel, *, virtual_key=False, hold_seconds=0.035, recheck=None):
+    def send(self, key, hwnd, cancel, *, virtual_key=False, hold_seconds=0.035, recheck=None, require_ch9329=False):
         with self.input_lock:
             function_key = FUNCTION_KEYS.get(key.upper())
-            if function_key is not None and not isinstance(self._hid_keyboard, CH9329Keyboard):
+            if (require_ch9329 or function_key is not None) and not isinstance(self._hid_keyboard, CH9329Keyboard):
                 return False
             vk = function_key[0] if function_key else ord(key)
             if not self._can_send(vk, hwnd, cancel):

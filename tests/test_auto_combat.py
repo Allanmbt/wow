@@ -14,6 +14,7 @@ from wow_assistant.combat.worker import CombatWorker
 from wow_assistant.device.hotkeys import Hotkeys, LowLevelKeyboardEvent, LowLevelMouseEvent
 from wow_assistant.device.windows import INPUT, WindowsInput
 from wow_assistant.ui.app import CombatApp
+from wow_assistant.vision.poison import PoisonHit
 
 
 class HotkeyTests(unittest.TestCase):
@@ -423,7 +424,7 @@ class WorkerTests(unittest.TestCase):
             def grab(self, rect):
                 return np.zeros((rect["height"], rect["width"], 4), np.uint8)
 
-        def send(key, hwnd, cancel, *, recheck=None):
+        def send(key, hwnd, cancel, *, recheck=None, require_ch9329=False):
             if recheck is not None and not recheck():
                 return False
             sent.append((clock[0], key))
@@ -446,7 +447,7 @@ class WorkerTests(unittest.TestCase):
         def classify(frame, baseline):
             return not (baseline[0, 0, 0] == 3 and any(key == "R" for _, key in sent)), 1.0
 
-        detector = SimpleNamespace(find=lambda frame: object() if clock[0] < 0.3 else None)
+        detector = SimpleNamespace(find=lambda frame: PoisonHit("poison_1", 1, 34) if clock[0] < 0.3 else None)
         with (patch("mss.MSS", Capture), patch("wow_assistant.combat.worker.time.monotonic", lambda: clock[0]),
               patch("wow_assistant.combat.worker.PoisonDetector", return_value=detector),
               patch("wow_assistant.combat.worker.classify_icon", return_value=(True, 1.0)),

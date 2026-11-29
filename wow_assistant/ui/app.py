@@ -5,6 +5,7 @@ import queue
 import sys
 import threading
 import time
+from base64 import b64encode
 from dataclasses import asdict
 
 from ..combat.protection import DEFAULT_THRESHOLDS, ProtectionThresholds
@@ -15,6 +16,7 @@ from ..device.windows import WindowsInput
 from ..gathering.cursor import LootMonitor, MiningMonitor
 from ..geometry import enable_dpi_awareness, region_on_screen
 from ..paths import config_path
+from ..vision.poison import load_debuff_icons
 from ..vision.seal import load_seal_setup, righteous_reference_available, setup_complete
 from ..vision.target import load_frame
 from .calibration import Calibration
@@ -50,11 +52,13 @@ class CombatApp(Calibration):
         self.protection_enabled = threading.Event()
         self.hammer_enabled = threading.Event()
         self.protection_settings_window = None
+        self.debuff_settings_window = None
         self.worker_combat_enabled = True
         self.seal_setup = {}
         self.status = tk.StringVar(value="已停止")
         self.detail = tk.StringVar()
         self.poison_region, self.poison_icon_size = None, None
+        self.debuff_icons = {}
         self.target_frame = None
         self.monitor_status = tk.StringVar()
         self.loot_status = tk.StringVar()
@@ -108,7 +112,7 @@ class CombatApp(Calibration):
         ttk.Checkbutton(skills, text="启用愤怒之锤", variable=self.hammer,
                         command=self.save_modes).pack(side="right")
         ttk.Label(skills, text="校验", style="Muted.TLabel").pack(side="left", padx=(0, 9))
-        extra_actions = {"poison": self.calibrate_poison, "target": self.calibrate_target}
+        extra_actions = {"poison": self.configure_debuffs, "target": self.calibrate_target}
         for key, label in (("seal", "圣印 Q"), ("sanction", "制裁 R"), ("strike", "神圣打击 E"),
                            ("judgment", "审判 E"), ("hammer", "愤怒之锤 F"), ("poison", "减益栏 V"), ("target", "目标框")):
             action = extra_actions.get(key, lambda key=key: self.calibrate(key))
@@ -194,6 +198,9 @@ class CombatApp(Calibration):
             self.region = data.get("seal_region")
             self.poison_region = data.get("poison_region")
             self.poison_icon_size = data.get("poison_icon_size")
+            self.debuff_icons, invalid_icons = load_debuff_icons(data.get("debuff_icons", {}))
+            for issue in invalid_icons:
+                self.log(f"跳过无效减益图标 · {issue}")
             self.target_frame = load_frame(data.get("target_frame"))
             self.seal_setup = load_seal_setup(data.get("seal_setup"))
             def read(path):
@@ -206,7 +213,7 @@ class CombatApp(Calibration):
             # 清理旧版的血条、经验等配置，保留技能坐标与原图片。
             if CONFIG.exists() and set(data) - {"combat_mode", "cursor_loot", "cursor_mining", "ready_threshold",
                                                 "seal_region", "strike_region", "judgment_region", "sanction_region", "hammer_region",
-                                                "poison_region", "poison_icon_size", "target_frame", "seal_dance",
+                                                "poison_region", "poison_icon_size", "debuff_icons", "target_frame", "seal_dance",
                                                 "seal_setup", "protection", "protection_thresholds", "hammer"}:
                 self.persist()
         except Exception as exc:
@@ -224,6 +231,8 @@ class CombatApp(Calibration):
             data["target_frame"] = self.target_frame
         if self.seal_setup:
             data["seal_setup"] = self.seal_setup
+        if self.debuff_icons:
+            data["debuff_icons"] = {name: b64encode(png).decode("ascii") for name, png in self.debuff_icons.items()}
         data.update({key + "_region": rect for key, rect in self.e_regions.items()})
         temporary = CONFIG.with_suffix(".json.tmp")
         temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -427,6 +436,7 @@ class CombatApp(Calibration):
         if self.worker.running and self.worker_combat_enabled == combat:
             return
         options = dict(poison_region=self.poison_region, poison_icon_size=self.poison_icon_size,
+                       debuff_icons=self.debuff_icons,
                        target_frame=self.target_frame, seal_setup=self.seal_setup,
                        dance_enabled=self.dance_enabled.is_set, protection_enabled=self.protection_enabled.is_set,
                        hammer_enabled=self.hammer_enabled.is_set,
@@ -505,7 +515,7 @@ class CombatApp(Calibration):
                     self.status.set(payload)
                     self.log(payload)
                 elif kind == "monitor" and self.worker.running:
-                    self.monitor_status.set("" if payload == "V 净化 · 未发现中毒" else payload)
+                    self.monitor_status.set("" if payload == "V 净化 · 未匹配减益" else payload)
                 elif kind == "target_frame":
                     token, profile = payload
                     if token is self.worker.cancel and not token.is_set():

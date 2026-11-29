@@ -1,7 +1,7 @@
 """技能、目标框和圣印舞的校验入口。"""
 
 from ..combat.skills import ATTACK_SKILLS, TEMPLATE, HammerIcon, icon_image, validate_skill_regions
-from ..vision.poison import PoisonDetector
+from ..vision.poison import BUILTIN_ICONS, POISON_TEMPLATES, PoisonDetector, validate_debuff_icon
 from ..vision.seal import SealDetector, setup_complete
 from ..vision.target import TargetFrameDetector, load_frame, saved_frame
 from .selection import select_screen_region
@@ -54,20 +54,119 @@ class Calibration:
         self.root.after(200, lambda: select_screen_region(self.root, selected,
                            lambda: setattr(self, "selecting", False), include_frame=True))
 
-    def calibrate_poison(self):
+    def configure_debuffs(self):
+        import base64
+        import tkinter as tk
+        from tkinter import ttk
+
+        if self.selecting:
+            return
+        existing = self.debuff_settings_window
+        if existing is not None and existing.winfo_exists():
+            existing.lift()
+            return
+        dialog = self.debuff_settings_window = tk.Toplevel(self.root)
+        dialog.title("减益栏 V")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        panel = ttk.Frame(dialog, padding=12)
+        panel.pack(fill="both", expand=True)
+        area = tk.StringVar(dialog)
+        ttk.Label(panel, textvariable=area).pack(anchor="w", pady=(0, 6))
+
+        list_frame = ttk.Frame(panel)
+        list_frame.pack(fill="x")
+        ttk.Style(dialog).configure("Debuff.Treeview", rowheight=34)
+        icons = ttk.Treeview(list_frame, show="tree", height=6, selectmode="none", style="Debuff.Treeview")
+        icons.column("#0", width=360, stretch=True)
+        scroll = ttk.Scrollbar(list_frame, orient="vertical", command=icons.yview)
+        icons.configure(yscrollcommand=scroll.set)
+        icons.pack(side="left", fill="x", expand=True)
+        scroll.pack(side="right", fill="y")
+        previews = []
+        feedback = tk.StringVar(dialog)
+
+        def refresh():
+            region = self.poison_region
+            area.set(f"检测范围 {region['width']} × {region['height']} 像素" if region else "尚未校验整排减益栏")
+            icons.delete(*icons.get_children())
+            previews.clear()
+            entries = [(BUILTIN_ICONS[path.stem], path.read_bytes()) for path in POISON_TEMPLATES]
+            entries.extend(self.debuff_icons.items())
+            for name, png in entries:
+                preview = tk.PhotoImage(master=dialog, data=base64.b64encode(png))
+                factor = max(1, (max(preview.width(), preview.height()) + 29)//30)
+                previews.append(preview.subsample(factor))
+                icons.insert("", "end", text=name, image=previews[-1])
+
+        def add_icon():
+            name = entered_name.get().strip()
+            names = (*BUILTIN_ICONS, *BUILTIN_ICONS.values(), *self.debuff_icons)
+            if not name or len(name) > 40 or name.casefold() in {item.casefold() for item in names}:
+                feedback.set("请输入 1～40 字且未使用的减益名称")
+                return
+
+            def selected(region, frame):
+                import cv2
+
+                previous = self.debuff_icons
+                try:
+                    validate_debuff_icon(frame)
+                    ok, encoded = cv2.imencode(".png", frame)
+                    if not ok:
+                        raise ValueError("图标保存失败")
+                    self.debuff_icons = {**previous, name: encoded.tobytes()}
+                    self.persist()
+                except (OSError, ValueError, cv2.error) as exc:
+                    self.debuff_icons = previous
+                    feedback.set(f"添加失败 · {exc}")
+                    return
+                entered_name.set("")
+                refresh()
+                icons.yview_moveto(1)
+                feedback.set(f"已保存 {name}")
+
+            self.stop()
+            self.selecting = True
+            self.log("请框选一个完整的玩家减益图标，倒计时文字尽量留在框外")
+            dialog.withdraw()
+            self.root.withdraw()
+
+            def closed():
+                self.selecting = False
+                dialog.deiconify()
+
+            self.root.after(200, lambda: select_screen_region(self.root, selected, closed, include_frame=True))
+
+        buttons = ttk.Frame(panel)
+        buttons.pack(fill="x", pady=(8, 0))
+        entered_name = tk.StringVar(dialog)
+        ttk.Label(buttons, text="名称").pack(side="left")
+        ttk.Entry(buttons, textvariable=entered_name, width=15).pack(side="left", padx=5)
+        ttk.Button(buttons, text="截图添加", command=add_icon).pack(side="left")
+        ttk.Button(buttons, text="校验整排减益栏", command=lambda: self.calibrate_poison(
+            dialog=dialog, on_saved=refresh, feedback=feedback)).pack(side="right")
+        ttk.Label(panel, textvariable=feedback, style="Notice.TLabel", wraplength=360).pack(anchor="w", pady=(6, 0))
+        refresh()
+
+    def calibrate_poison(self, *, dialog=None, on_saved=None, feedback=None):
         if self.selecting:
             return
         self.stop()
         self.selecting = True
-        self.monitor_status.set("请在中毒时框选自己的整排减益图标（含图标，不必包含倒计时）")
+        prompt = "出现任一已添加的减益时，请框选玩家的整排减益栏"
+        self.monitor_status.set(prompt)
+        self.log(prompt)
+        if dialog is not None:
+            dialog.withdraw()
         self.root.withdraw()
         def selected(region, frame):
             try:
                 if not (20 <= region["height"] <= 400 and 20 <= region["width"] <= 1200):
                     raise ValueError("请框选自己的减益栏，范围应在 1200×400 像素以内")
-                hit = PoisonDetector().find(frame)
+                hit = PoisonDetector(custom_icons=self.debuff_icons).find(frame)
                 if hit is None:
-                    raise ValueError("未核验到这两种中毒图标，请在中毒时重新框选")
+                    raise ValueError("未核验到已配置的图标，请在出现对应减益时重新框选")
                 old_region, old_size = self.poison_region, self.poison_icon_size
                 self.poison_region, self.poison_icon_size = dict(region), hit.size
                 try:
@@ -76,12 +175,18 @@ class Calibration:
                     self.poison_region, self.poison_icon_size = old_region, old_size
                     raise
                 self.update_labels()
+                if on_saved is not None:
+                    on_saved()
+                if feedback is not None:
+                    feedback.set("已保存减益栏范围")
             except Exception as exc:
-                self.monitor_status.set(f"净化校验失败：{exc}")
+                (feedback if feedback is not None else self.monitor_status).set(f"净化校验失败 · {exc}")
 
         def closed():
             self.selecting = False
             self.monitor_status.set("")
+            if dialog is not None:
+                dialog.deiconify()
 
         self.root.after(200, lambda: select_screen_region(self.root, selected, closed, include_frame=True))
 

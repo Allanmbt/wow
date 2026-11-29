@@ -6,7 +6,7 @@ from math import ceil
 
 from ..geometry import region_on_screen
 from ..vision.player_vitals import PlayerVitalsMonitor
-from ..vision.poison import CleansePolicy, PoisonDetector
+from ..vision.poison import BUILTIN_ICONS, CleansePolicy, PoisonDetector
 from ..vision.seal import SEAL_NAMES, WISDOM, SealDancePolicy, SealMonitor, setup_complete
 from ..vision.target import TargetMonitor, UNKNOWN
 from .policy import AttackPolicy, CombatPolicy, TargetGrace
@@ -124,7 +124,7 @@ class CombatWorker:
                     try:
                         if not region_on_screen(poison_region, monitors):
                             raise ValueError("减益栏超出屏幕，请重新校验")
-                        detector = PoisonDetector(options.get("poison_icon_size"))
+                        detector = PoisonDetector(options.get("poison_icon_size"), custom_icons=options.get("debuff_icons"))
                     except Exception as exc:
                         self.events.put(("monitor", f"净化未启用：{exc}"))
                 cleanse = CleansePolicy()
@@ -348,14 +348,19 @@ class CombatWorker:
                         image = cv2.cvtColor(np.asarray(capture.grab(poison_region)), cv2.COLOR_BGRA2BGR)
                         poison_hit = detector.find(image)
                         if cleanse.observe(time.monotonic(), poison_hit):
-                            self.events.put(("log", "V 后中毒图标持续消失，已确认解除"))
+                            self.events.put(("log", "V 后已配置的减益图标持续消失"))
                     now = time.monotonic()
                     if (not wisdom_cast and cleanse.due(now, poison_hit) and not self.native.modifiers_down()
-                            and self.native.send("V", hwnd, self.cancel)):
+                            and self.native.send("V", hwnd, self.cancel, require_ch9329=True)):
                         cleanse.sent(time.monotonic())
-                        self.events.put(("monitor", f"已发送 V · 等待中毒图标消失 · 累计 {cleanse.count} 次"))
+                        name = BUILTIN_ICONS.get(poison_hit.name, poison_hit.name)
+                        self.events.put(("monitor", f"{name} · CH9329 已发送 V · 累计 {cleanse.count} 次"))
                     elif detector and now-last_update >= 0.4:
-                        self.events.put(("monitor", "V 净化 · 未发现中毒" if poison_hit is None else "V 净化 · 中毒仍在，等待冷却后重试"))
+                        status = "V 净化 · 未匹配减益"
+                        if poison_hit is not None:
+                            name = BUILTIN_ICONS.get(poison_hit.name, poison_hit.name)
+                            status = f"V 净化 · {name} · 等待复核"
+                        self.events.put(("monitor", status))
                     mining = self.mining_active is not None and self.mining_active()
                     dance_on = dance_enabled() and not mana_locked
                     if dance_on and target_reading.alive and seal_init_pending:

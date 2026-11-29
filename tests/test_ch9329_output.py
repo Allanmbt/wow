@@ -111,6 +111,25 @@ class CH9329Tests(unittest.TestCase):
         native.close()
         self.assertTrue(port.closed)
 
+    def test_cleanse_v_requires_ch9329_and_sends_keyboard_reports(self):
+        port, _ = self.connect(INFO, ACK, ACK)
+        native = WindowsInput.__new__(WindowsInput)
+        native.input_lock = threading.Lock()
+        native.foreground = lambda: 123
+        native.api = SimpleNamespace(SendInput=Mock(), GetAsyncKeyState=lambda key: 0)
+        cancel = SimpleNamespace(is_set=lambda: False, wait=Mock())
+        pico = Mock()
+        for backend in (None, pico):
+            native._hid_keyboard = backend
+            self.assertFalse(native.send("V", 123, cancel, require_ch9329=True))
+        pico.tap.assert_not_called()
+
+        native._hid_keyboard = CH9329Keyboard("COM3")
+        self.assertTrue(native.send("V", 123, cancel, require_ch9329=True))
+        self.assertEqual(port.requests, [GET_INFO, bytes.fromhex("57 AB 00 02 08 00 00 19 00 00 00 00 00 25"), RELEASE])
+        native.api.SendInput.assert_not_called()
+        native.close()
+
     def test_probe_reports_usb_disconnected_without_sending_a_key(self):
         port, _ = self.connect(NOT_ENUMERATED)
         keyboard = CH9329Keyboard("COM3")
