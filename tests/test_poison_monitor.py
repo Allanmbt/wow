@@ -14,7 +14,8 @@ import numpy as np
 
 from wow_assistant.combat.worker import CombatWorker
 from wow_assistant.ui.app import CombatApp
-from wow_assistant.vision.poison import CleansePolicy, PoisonDetector, PoisonHit, POISON_TEMPLATES, load_debuff_icons
+from wow_assistant.vision.poison import (CleansePolicy, PoisonDetector, PoisonHit, POISON_TEMPLATES,
+                                         debuff_search_region, load_debuff_icons)
 
 
 def scene(index=0, size=34, x=70):
@@ -61,15 +62,40 @@ class PoisonTests(unittest.TestCase):
                 self.assertEqual(detector.find(frame).name, name)
         self.assertEqual(detector.find(scene()).name, "poison_1")
 
+    def test_legacy_single_slot_finds_rectangular_icon_in_neighboring_slot(self):
+        original = dict(left=280, top=100, width=43, height=41)
+        monitor = dict(left=0, top=0, width=360, height=200)
+        box = debuff_search_region(original, [monitor])
+        self.assertLess(box["left"], original["left"] - original["width"])
+        self.assertEqual(box["left"] + box["width"], monitor["width"])
+        whole_row = dict(original, left=100, width=200)
+        self.assertEqual(debuff_search_region(whole_row, [monitor]), whole_row)
+
+        icon = np.random.default_rng(7).integers(0, 255, (39, 43, 3), dtype=np.uint8)
+        png = cv2.imencode(".png", icon)[1].tobytes()
+        detector = PoisonDetector(36, paths=(), custom_icons={"矩形图标": png})
+        scene = np.zeros((box["height"], box["width"], 3), dtype=np.uint8)
+        scene[7:46, 44:87] = icon
+        self.assertIsNone(detector.find(scene[:, -43:]))
+        hit = detector.find(scene)
+        self.assertEqual(hit.name, "矩形图标")
+        self.assertGreater(hit.score, .99)
+
     def test_cleanse_immediately_rechecks_after_gcd_only_while_poison_remains(self):
         policy = CleansePolicy()
         hit = PoisonHit("poison_1", 1, 34)
         self.assertTrue(policy.due(0, hit))
         policy.sent(0)
-        self.assertFalse(policy.due(1.59, hit))
-        self.assertTrue(policy.due(1.61, hit))
-        self.assertFalse(policy.due(10, None))
         self.assertEqual(policy.block_until, 1.5)
+        self.assertFalse(policy.due(.19, hit))
+        self.assertTrue(policy.due(.21, hit))
+        policy.sent(.21)
+        self.assertTrue(policy.due(.42, hit))
+        policy.sent(.42)
+        self.assertFalse(policy.due(.59, hit))
+        self.assertFalse(policy.due(2.01, hit))
+        self.assertTrue(policy.due(2.03, hit))
+        self.assertFalse(policy.due(10, None))
 
     def test_confirmation_needs_persistent_disappearance_after_v(self):
         policy = CleansePolicy()
@@ -77,6 +103,7 @@ class PoisonTests(unittest.TestCase):
         policy.sent(0)
         self.assertFalse(policy.observe(.1, None))
         self.assertFalse(policy.observe(.2, PoisonHit("poison_2", 1, 34)))
+        self.assertFalse(policy.due(.25, PoisonHit("poison_2", 1, 34)))
         self.assertFalse(policy.observe(.3, None))
         self.assertTrue(policy.observe(.6, None))
         self.assertEqual(policy.confirmed, 1)
@@ -129,7 +156,7 @@ class PoisonTests(unittest.TestCase):
 
 
 class WorkerTests(unittest.TestCase):
-    def run_scene(self, poisoned=False, change_focus=False):
+    def run_scene(self, poisoned=False, change_focus=False, clear_after_first=False):
         clock, sent = [0.0], []
         cancel = threading.Event()
         def wait(seconds):
@@ -139,9 +166,11 @@ class WorkerTests(unittest.TestCase):
         cancel.wait = wait
         def foreground():
             return 456 if change_focus and clock[0] < 1 else 123
-        def send(key, hwnd, token, *, require_ch9329=False):
+        def send(key, hwnd, token, *, require_ch9329=False, recheck=None):
             self.assertEqual(foreground(), 123)
             self.assertEqual(require_ch9329, key == "V")
+            if recheck is not None and not recheck():
+                return False
             sent.append((clock[0], key))
             return True
         native = SimpleNamespace(foreground=foreground, modifiers_down=lambda: False, send=send)
@@ -158,7 +187,11 @@ class WorkerTests(unittest.TestCase):
         for key in ("strike", "judgment"):
             options[key+"_region"], options[key+"_reference"] = rect.copy(), object()
         detector = Mock()
-        detector.find.side_effect = lambda frame: PoisonHit("自定义减益", 1, 34) if clock[0] < .5 else None
+        def read_debuff(frame):
+            if clock[0] < .5 and not (clear_after_first and any(key == "V" for _, key in sent)):
+                return PoisonHit("自定义减益", 1, 34)
+            return None
+        detector.find.side_effect = read_debuff
         if poisoned:
             options.update(poison_region=rect.copy(), poison_icon_size=34)
         events = queue.Queue()
@@ -167,20 +200,28 @@ class WorkerTests(unittest.TestCase):
         with patch("mss.MSS", Capture), patch("wow_assistant.combat.worker.time.monotonic", lambda: clock[0]), patch("wow_assistant.combat.worker.PoisonDetector", return_value=detector), patch("wow_assistant.combat.worker.classify_icon", return_value=(False, 1)), patch("wow_assistant.combat.worker.classify_attack_icon", return_value=(True, 1)):
             worker.run(123, rect, object(), .9, options)
         self.assertFalse(any(kind == "error" for kind, _ in events.queue))
+        if poisoned:
+            self.assertTrue(any(kind == "log" and "CH9329 已发送 V" in message for kind, message in events.queue))
         return sent
 
     def test_poison_sends_v_before_attacks_and_waits_for_gcd(self):
         sent = self.run_scene(poisoned=True)
         self.assertEqual(sent[0][1], "V")
-        self.assertEqual(sum(key == "V" for _, key in sent), 1)
+        cleanse_presses = [now for now, key in sent if key == "V"]
+        self.assertEqual(len(cleanse_presses), 3)
+        self.assertLessEqual(cleanse_presses[-1] - cleanse_presses[0], .6)
         attacks = [now for now, key in sent if key == "E"]
         self.assertTrue(attacks)
-        self.assertGreaterEqual(attacks[0], 1.5)
+        self.assertGreaterEqual(attacks[0], cleanse_presses[-1] + 1.5)
 
     def test_focus_return_resumes_same_session_without_manual_restart(self):
         sent = self.run_scene(change_focus=True)
         self.assertTrue(sent)
         self.assertTrue(all(now >= 1 for now, _ in sent))
+
+    def test_disappearing_debuff_stops_after_first_press(self):
+        sent = self.run_scene(poisoned=True, clear_after_first=True)
+        self.assertEqual(sum(key == "V" for _, key in sent), 1)
 
 
 if __name__ == "__main__":

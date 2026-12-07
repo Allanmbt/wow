@@ -10,8 +10,10 @@ import queue
 import sys
 import time
 
-from ..combat.skills import (ATTACK_SKILLS, OPTIONAL_ATTACK_SKILLS, TEMPLATE, HammerIcon,
-                             classify_attack_icon, classify_icon, infer_hammer_region, validate_skill_regions)
+from ..combat.roles import PVP, ROLES
+from ..combat.skills import (OPTIONAL_ATTACK_SKILLS, PVE_SKILLS, HammerIcon, classify_attack_icon,
+                             classify_icon, classify_pve_icon, infer_hammer_region, infer_pve_skill_regions,
+                             validate_skill_regions)
 from ..device.hotkeys import Hotkeys
 from ..device.windows import WindowsInput
 from ..geometry import enable_dpi_awareness, region_on_screen
@@ -84,8 +86,9 @@ def window_line(window):
 
 def load_config():
     data = json.loads(CONFIG.read_text(encoding="utf-8"))
-    validate_skill_regions({key: data.get(key+"_region") for key in ("seal", *ATTACK_SKILLS)},
-                           include_hammer=(data.get("hammer") is True))
+    role = ROLES.get(data.get("combat_role"), PVP)
+    regions = {key: data.get(role.skill_config_key(key) + "_region") for key in role.attack_skills}
+    validate_skill_regions(dict(regions, seal=data.get(role.seal_region_key)), include_hammer=(data.get("hammer") is True))
     return data
 
 
@@ -101,14 +104,19 @@ def probe_icons(native, snapshot, output, number, label, log):
     allowed = bool(fg["hwnd"]) and not fg["own"]
     log("    原程序前台检查=" + ("通过；请核对上述标题是否确实是游戏" if allowed else "未通过：空窗口或工具自身"))
     data = load_config()
-    log("[4 配置] 文件可读、技能位置互不冲突")
-    regions = {key: data.get(key+"_region") for key in ("seal", *ATTACK_SKILLS)}
+    role = ROLES.get(data.get("combat_role"), PVP)
+    log(f"[4 配置] {role.label} · 文件可读、技能位置互不冲突")
+    regions = {key: data.get(role.skill_config_key(key) + "_region") for key in role.attack_skills}
+    regions["seal"] = data.get(role.seal_region_key)
+    if role.rotation:
+        for key, region in infer_pve_skill_regions(regions["seal"], regions["judgment"]).items():
+            regions[key] = regions[key] or region
     if data.get("hammer") is not True:
         regions["hammer"] = None
-    elif regions["hammer"] is None:
+    elif regions["hammer"] is None and not role.rotation:
         regions["hammer"] = infer_hammer_region(regions["seal"], regions["judgment"])
-    keys = [("seal", "圣印", TEMPLATE),
-            *((key, name, path) for key, (name, _, path) in ATTACK_SKILLS.items()
+    keys = [("seal", "圣印", role.seal_template),
+            *((key, name, path) for key, (name, _, path) in role.attack_skills.items()
               if key not in OPTIONAL_ATTACK_SKILLS or regions[key])]
     modifiers = [name for vk, name in ((0x11, "Ctrl"), (0x10, "Shift"), (0x12, "Alt"), (0x5B, "左Win"), (0x5C, "右Win"))
                  if native.api.GetAsyncKeyState(vk) & 0x8000]
@@ -128,7 +136,7 @@ def probe_icons(native, snapshot, output, number, label, log):
                 log(f"[6 图标/{name}] 失败：坐标未配置或超出屏幕 {region}")
                 continue
             reference = None
-            if key != "hammer" or (data.get("hammer_region") and path.exists()):
+            if key != "hammer" or (data.get(role.skill_config_key(key) + "_region") and path.exists()):
                 reference = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_COLOR)
             if reference is None and key != "hammer":
                 raise ValueError(f"无法读取模板 {path.name}")
@@ -137,6 +145,8 @@ def probe_icons(native, snapshot, output, number, label, log):
                 state, score = HammerIcon(reference).classify(image)
             elif key == "seal":
                 state, score = classify_icon(image, reference, float(data.get("ready_threshold", .90)))
+            elif key in PVE_SKILLS:
+                state, score = classify_pve_icon(image, reference)
             else:
                 state, score = classify_attack_icon(image, reference)
             inside = (bounds is not None and region["left"] >= bounds["left"] and region["top"] >= bounds["top"]
@@ -150,7 +160,8 @@ def probe_icons(native, snapshot, output, number, label, log):
                 (output/f"{number}_{label}_{key}.png").write_bytes(encoded.tobytes())
             if key == "seal":
                 results["q_ready"] = state
-                log("    Q 判断=" + ("本帧符合；还需连续稳定约0.6秒" if state is True else "本帧不符合，不会自动Q"))
+                stable_seconds = 0.15 if role.rotation else 0.6
+                log("    Q 判断=" + (f"本帧符合；还需连续稳定约{stable_seconds}秒" if state is True else "本帧不符合，不会自动Q"))
     log("[7 结果] 本测试未发送按键或右键；以上只检查识别与启动条件。")
     return results
 

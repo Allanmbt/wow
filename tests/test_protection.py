@@ -17,6 +17,16 @@ from wow_assistant.vision.target import TargetReading
 
 
 class ProtectionTests(unittest.TestCase):
+    def test_pve_protection_keeps_health_actions_without_mana_seal(self):
+        policy = ProtectionPolicy(mana_seal=False)
+        policy.observe(PlayerVitals(80, 15, 1))
+        self.assertFalse(policy.mana_locked)
+        self.assertFalse(policy.wisdom_due(1, PlayerVitals(80, 15, 1), COMMAND))
+        low = PlayerVitals(12, 15, 2)
+        policy.observe(low)
+        self.assertTrue(policy.potion_due(2, low))
+        self.assertTrue(policy.heal_due(2, low))
+
     def test_heal_retries_after_cast_window_and_needs_two_fresh_recovery_readings(self):
         policy = ProtectionPolicy()
         first = PlayerVitals(49, 29, 1.0)

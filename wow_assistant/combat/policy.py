@@ -3,7 +3,8 @@
 from dataclasses import dataclass
 from random import randint, uniform
 
-from .skills import ATTACK_SKILLS, E_SKILLS
+from .skills import ATTACK_SKILLS, E_SKILLS, PVE_SKILLS
+from .roles import PVP
 from ..vision.target import NON_HOSTILE
 
 TARGET_GRACE_SECONDS = 15.0
@@ -132,9 +133,12 @@ class AttackSkill:
 class AttackPolicy:
     """制裁优先，斩杀阶段愤怒之锤优先于共享 E。"""
 
-    def __init__(self):
-        self.skills = {key: AttackSkill(name, cd) for key, (name, cd, _) in ATTACK_SKILLS.items()
+    def __init__(self, role=PVP):
+        self.skills = {key: AttackSkill(name, cd) for key, (name, cd, _) in role.attack_skills.items()
                        if key != "hammer"}
+        self.rotation = role.rotation
+        if self.rotation:
+            self.skills["seal"] = AttackSkill("圣印", 0.0)
         self.last_attack = -float("inf")
         self.clear_burst()
 
@@ -155,7 +159,9 @@ class AttackPolicy:
 
     def observe(self, now, states):
         for key, skill in self.skills.items():
-            skill.observe(now, states.get(key))
+            state = states.get(key)
+            # 新技能通过连续离开就绪图标确认施放，短暂公共冷却仍可补发。
+            skill.observe(now, state is True if key in PVE_SKILLS else state)
         if self.burst_left:
             self.burst_targets = tuple(key for key in self.burst_targets if states.get(key) is True)
             if not self.burst_targets:
@@ -164,7 +170,7 @@ class AttackPolicy:
     def candidates(self, now, *, hammer_allowed=False):
         if now - self.last_attack < ATTACK_MIN_GAP:
             return ()
-        if self.skills["sanction"].due(now):
+        if "sanction" in self.skills and self.skills["sanction"].due(now):
             return ("sanction",)
         if hammer_allowed and "hammer" in self.skills and self.skills["hammer"].due(now):
             return ("hammer",)
@@ -175,7 +181,14 @@ class AttackPolicy:
             if followup:
                 return followup if now >= self.burst_next else ()
             self.clear_burst()
-        return tuple(key for key in E_SKILLS if self.skills[key].due(now))
+        if not self.rotation:
+            return tuple(key for key in E_SKILLS if self.skills[key].due(now))
+        available = [tuple(key for key in group if self.skills[key].due(now)) for group in self.rotation]
+        return min((group for group in available if group), default=(), key=self._last_attempt)
+
+    def _last_attempt(self, group):
+        return min(self.skills[key].last_sent if self.skills[key].last_sent is not None else -float("inf")
+                   for key in group)
 
     def sent(self, now, candidates):
         continuing = (self.burst_left > 0 and now <= self.burst_until

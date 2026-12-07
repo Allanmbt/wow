@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from wow_assistant.combat.policy import AttackPolicy, CombatPolicy
+from wow_assistant.combat.roles import PVE, PVP
 from wow_assistant.combat.skills import (_skill_capture_plan, classify_attack_icon, classify_icon,
                                          icon_similarity, validate_skill_regions)
 from wow_assistant.combat.worker import CombatWorker
@@ -15,6 +16,7 @@ from wow_assistant.device.hotkeys import Hotkeys, LowLevelKeyboardEvent, LowLeve
 from wow_assistant.device.windows import INPUT, WindowsInput
 from wow_assistant.ui.app import CombatApp
 from wow_assistant.vision.poison import PoisonHit
+from wow_assistant.vision.target import TargetReading
 
 
 class HotkeyTests(unittest.TestCase):
@@ -88,6 +90,7 @@ class CalibrationTests(unittest.TestCase):
         app.selecting = False
         app.stop, app.log, app.root, app.status, app.persist = Mock(), Mock(), Mock(), Mock(), Mock()
         app.region = dict(left=1252, top=945, width=59, height=63)
+        app.reference = None
         app.e_regions = dict(strike=dict(app.region, left=1195), judgment=None)
         app.calibrate("seal")
         def select(root, selected, closed, **kwargs):
@@ -454,13 +457,13 @@ class WorkerTests(unittest.TestCase):
               patch("wow_assistant.combat.worker.classify_attack_icon", classify)):
             worker.run(123, region, reference, 0.9, options)
         self.assertFalse(any(kind == "error" for kind, _ in worker.events.queue))
-        self.assertEqual([key for now, key in sent if now < mining_until], ["V"])
+        self.assertEqual([key for now, key in sent if now < mining_until], ["V", "V"])
         self.assertEqual(list(dict.fromkeys(key for now, key in sent if now >= mining_until)), ["R", "E", "Q"])
 
-    def test_worker_sends_r_first_then_e_when_sanction_cools(self):
+    def run_role_combat(self, role, *, seal_calibrated):
         import numpy as np
 
-        clock, sent = [0.0], []
+        clock, sent, classified = [0.0], [], set()
         region = dict(left=10, top=10, width=40, height=40)
         reference = np.zeros((40, 40, 3), np.uint8)
 
@@ -476,7 +479,10 @@ class WorkerTests(unittest.TestCase):
             def grab(self, rect):
                 return np.zeros((rect["height"], rect["width"], 4), np.uint8)
 
-        def send(key, hwnd, cancel):
+        def send(key, hwnd, cancel, *, recheck=None, require_ch9329=False):
+            self.assertEqual(require_ch9329, role == PVE)
+            if recheck is not None and not recheck():
+                return False
             sent.append(key)
             if len(sent) == 2 or clock[0] > 2:
                 cancel.set()
@@ -491,20 +497,36 @@ class WorkerTests(unittest.TestCase):
                 worker.cancel.set()
 
         worker.cancel.wait = wait
-        options = {}
+        options = dict(role=role, target_frame=None)
+        target = TargetReading("alive", 90, engaged=True)
         for i, key in enumerate(("strike", "judgment", "sanction"), 1):
             options[key + "_region"] = dict(region, left=i * 100)
             options[key + "_reference"] = np.full_like(reference, i)
 
         def classify(frame, baseline):
-            return not (baseline[0, 0, 0] == 3 and "R" in sent), 1.0
+            skill = int(baseline[0, 0, 0])
+            classified.add(skill)
+            return not (skill == 3 and "R" in sent), 1.0
 
         with (patch("mss.MSS", Capture), patch("wow_assistant.combat.worker.time.monotonic", lambda: clock[0]),
-              patch("wow_assistant.combat.worker.classify_icon", return_value=(False, 0.0)),
+              patch("wow_assistant.combat.worker.TargetMonitor", return_value=Mock(sample=Mock(return_value=target))),
+              patch("wow_assistant.combat.worker.classify_icon", return_value=(role == PVE, 1.0)),
               patch("wow_assistant.combat.worker.classify_attack_icon", classify)):
-            worker.run(123, region, reference, 0.9, options)
-        self.assertFalse(any(kind == "error" for kind, _ in worker.events.queue))
+            worker.run(123, region if seal_calibrated else None, reference if seal_calibrated else None, .9, options)
+        self.assertFalse(any(kind == "error" for kind, _ in worker.events.queue), list(worker.events.queue))
+        return sent, classified
+
+    def test_worker_sends_r_first_then_e_when_sanction_cools(self):
+        sent, classified = self.run_role_combat(PVP, seal_calibrated=True)
         self.assertEqual(sent, ["R", "E"])
+        self.assertEqual(classified, {1, 2, 3})
+
+    def test_pve_skips_sanction_and_only_sends_q_after_calibration(self):
+        for calibrated, expected in ((True, ["Q", "Q"]), (False, ["E", "E"])):
+            with self.subTest(calibrated=calibrated):
+                sent, classified = self.run_role_combat(PVE, seal_calibrated=calibrated)
+                self.assertEqual(sent, expected)
+                self.assertEqual(classified, {1, 2})
 
     def test_nearby_icons_share_a_capture_with_correct_crops(self):
         import numpy as np
@@ -605,8 +627,8 @@ class WorkerTests(unittest.TestCase):
         worker.cancel.wait = lambda seconds: worker.cancel.set()
         with patch("mss.MSS", Capture):
             rect = dict(left=10, top=10, width=40, height=40)
-            worker.run(123, rect, None, 0.9, dict(strike_region=rect, strike_reference=object(),
-                                                  judgment_region=rect, judgment_reference=object()))
+            worker.run(123, rect, object(), 0.9, dict(strike_region=rect, strike_reference=object(),
+                                                     judgment_region=rect, judgment_reference=object()))
         self.assertTrue(worker.cancel.is_set())
         kind, payload = events.get_nowait()
         self.assertEqual(kind, "state")

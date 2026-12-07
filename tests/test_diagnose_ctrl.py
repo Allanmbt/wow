@@ -9,8 +9,8 @@ from unittest.mock import Mock, patch
 import cv2
 import numpy as np
 
-from wow_assistant.combat.skills import ATTACK_SKILLS, HAMMER_UNAVAILABLE, infer_hammer_region
-from wow_assistant.tools.diagnose_ctrl import (CONFIG, TEMPLATE, DiagnosticHotkeys,
+from wow_assistant.combat.skills import ATTACK_SKILLS, HAMMER_UNAVAILABLE, TEMPLATE, infer_hammer_region
+from wow_assistant.tools.diagnose_ctrl import (CONFIG, DiagnosticHotkeys,
                            DiagnosticInput, print_summary, probe_icons)
 
 
@@ -36,6 +36,7 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_icon_probe_saves_evidence_without_sending_input(self):
         config = json.loads(CONFIG.read_text(encoding="utf-8"))
+        config["combat_role"] = "pvp"
         config["hammer"] = True
         images = {}
         for key, path in [("seal", TEMPLATE), *((key, path) for key, (_, _, path) in ATTACK_SKILLS.items())]:
@@ -68,6 +69,9 @@ class DiagnosticTests(unittest.TestCase):
             disabled = probe_icons(native, snapshot, Path(directory), 2, "sample", messages.append)
             self.assertIn("hammer", result["inside"])
             self.assertNotIn("hammer", disabled["inside"])
+            config.update(combat_role="pve", pve_seal_region=None, holy_shield_region=None, consecration_region=None)
+            pve = probe_icons(native, snapshot, Path(directory), 3, "sample", messages.append)
+            self.assertEqual(set(pve["inside"]), {"strike", "judgment"})
         self.assertTrue(any("愤怒之锤] 灰暗/不可用" in message for message in messages))
         native.send.assert_not_called()
         native.right_click.assert_not_called()

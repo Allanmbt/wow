@@ -6,13 +6,14 @@ from math import ceil
 
 from ..geometry import region_on_screen
 from ..vision.player_vitals import PlayerVitalsMonitor
-from ..vision.poison import BUILTIN_ICONS, CleansePolicy, PoisonDetector
+from ..vision.poison import BUILTIN_ICONS, CleansePolicy, PoisonDetector, debuff_search_region
 from ..vision.seal import SEAL_NAMES, WISDOM, SealDancePolicy, SealMonitor, setup_complete
 from ..vision.target import TargetMonitor, UNKNOWN
 from .policy import AttackPolicy, CombatPolicy, TargetGrace
 from .protection import DEFAULT_THRESHOLDS, HEAL_KEY, POTION_KEY, WISDOM_KEY, ProtectionPolicy
-from .skills import (ATTACK_SKILLS, HAMMER_KEY, HAMMER_THRESHOLD, OPTIONAL_ATTACK_SKILLS, SANCTION_KEY,
-                     HammerIcon, _skill_capture_plan, classify_attack_icon, classify_icon,
+from .roles import PVP
+from .skills import (ATTACK_KEYS, HAMMER_KEY, HAMMER_THRESHOLD, OPTIONAL_ATTACK_SKILLS, PVE_SKILLS, SANCTION_KEY,
+                     HammerIcon, _skill_capture_plan, classify_attack_icon, classify_icon, classify_pve_icon,
                      infer_hammer_region, validate_skill_regions)
 
 SKILL_SAMPLE_INTERVAL = 0.025
@@ -20,6 +21,7 @@ POISON_SAMPLE_INTERVAL = 0.050
 COMBAT_POLL_INTERVAL = 0.005
 COMBAT_IDLE_POLL_INTERVAL = 0.10
 PLAYER_VITALS_INTERVAL = 0.20
+SEAL_ACTIVE_STABILITY = 0.10
 
 
 class CombatWorker:
@@ -53,14 +55,15 @@ class CombatWorker:
                                        daemon=True, name="Combat")
         self.thread.start()
 
-    def _send_attack(self, key, hwnd, target_ready=None):
-        if self.mining_active is None and target_ready is None:
+    def _send_attack(self, key, hwnd, target_ready=None, *, require_ch9329=False):
+        if self.mining_active is None and target_ready is None and not require_ch9329:
             return self.native.send(key, hwnd, self.cancel)
         # WindowsInput 在共用键鼠锁内、串口握手后再次检查。
         def recheck():
             return ((self.mining_active is None or not self.mining_active())
                     and (target_ready is None or target_ready()))
-        return self.native.send(key, hwnd, self.cancel, recheck=recheck)
+        options = {"require_ch9329": True} if require_ch9329 else {}
+        return self.native.send(key, hwnd, self.cancel, recheck=recheck, **options)
 
     def run(self, hwnd, region, reference, threshold, options=None):
         options = options or {}
@@ -75,6 +78,9 @@ class CombatWorker:
                                   if get_client_bounds is not None else None)
                 next_vitals = 0.0
                 monitors = capture.monitors[1:]
+                role = options.get("role", PVP)
+                role_skills = role.attack_skills
+                uses_rotation = bool(role.rotation)
                 combat_enabled = options.get("combat_enabled", True)
                 protection_enabled = options.get("protection_enabled", lambda: False)
                 protection_thresholds = options.get("protection_thresholds", lambda: DEFAULT_THRESHOLDS)
@@ -83,10 +89,11 @@ class CombatWorker:
                 next_wisdom_probe = 0.0
                 skill_regions, skill_references = {}, {}
                 if combat_enabled:
-                    if not region_on_screen(region, monitors):
+                    if region_on_screen(region, monitors) and reference is not None:
+                        skill_regions["seal"], skill_references["seal"] = region, reference
+                    elif role.q_required:
                         raise ValueError("圣印区域已超出屏幕，请重新定位")
-                    skill_regions["seal"], skill_references["seal"] = region, reference
-                    for key, (name, _, _) in ATTACK_SKILLS.items():
+                    for key, (name, _, _) in role_skills.items():
                         if key == "hammer":
                             continue
                         skill_region = options.get(key + "_region")
@@ -94,6 +101,8 @@ class CombatWorker:
                         if key in OPTIONAL_ATTACK_SKILLS and (skill_region is None or skill_reference is None):
                             continue
                         if not region_on_screen(skill_region, monitors) or skill_reference is None:
+                            if key in PVE_SKILLS:
+                                continue
                             raise ValueError(f"请先校准{name}的就绪图标，再开启自动攻击")
                         skill_regions[key] = skill_region
                         skill_references[key] = skill_reference
@@ -112,36 +121,43 @@ class CombatWorker:
                 hammer_icon = None
                 hammer_requested = False
                 hammer_enabled = options.get("hammer_enabled", lambda: False)
-                seal_setup = options.get("seal_setup", {})
+                seal_setup = options.get("seal_setup", {}) if role.seal_dance or role.mana_seal else {}
                 dance_enabled = options.get("dance_enabled", lambda: False)
                 seal_configured = setup_complete(seal_setup)
                 seal_monitor = None
                 seal_init_pending = bool(seal_setup)
-                dance = SealDancePolicy()
+                dance = SealDancePolicy() if role.seal_dance else None
                 poison_region = options.get("poison_region") if combat_enabled else None
                 detector = None
                 if poison_region:
                     try:
                         if not region_on_screen(poison_region, monitors):
                             raise ValueError("减益栏超出屏幕，请重新校验")
+                        poison_region = debuff_search_region(poison_region, monitors)
                         detector = PoisonDetector(options.get("poison_icon_size"), custom_icons=options.get("debuff_icons"))
                     except Exception as exc:
                         self.events.put(("monitor", f"净化未启用：{exc}"))
                 cleanse = CleansePolicy()
                 poison_hit = None
                 next_skill_capture = next_poison_capture = 0.0
-                policy, attacks = CombatPolicy(time.monotonic()), AttackPolicy()
+                policy, attacks = CombatPolicy(time.monotonic()), AttackPolicy(role)
                 target_grace = TargetGrace()
-                states = {key: None for key in ATTACK_SKILLS if key in skill_regions}
+                states = {key: None for key in role_skills if key in skill_regions}
+                if uses_rotation:
+                    states["seal"] = None
                 scores = dict.fromkeys(states, 0.0)
+                rotation_counts = dict.fromkeys(PVE_SKILLS, 0)
                 sanction_count = hammer_count = 0
                 seal_score = 0.0
+                seal_active_since = None
+                seal_active = False
                 ready, last_update = None, 0
                 attack_was_enabled = False
 
                 def reset_attack_observations(now):
-                    nonlocal ready, seal_score, next_skill_capture
+                    nonlocal ready, seal_score, next_skill_capture, seal_active_since
                     ready, seal_score = None, 0.0
+                    seal_active_since = None
                     policy.ready_since = policy.changed_since = None
                     for key in states:
                         states[key], scores[key] = None, 0.0
@@ -181,6 +197,42 @@ class CombatWorker:
                 def send_q():
                     return target_ok and self._send_attack("Q", hwnd, check_target if track_target else None)
 
+                def detect_debuff():
+                    image = cv2.cvtColor(np.asarray(capture.grab(poison_region)), cv2.COLOR_BGRA2BGR)
+                    return detector.find(image)
+
+                def recheck_debuff():
+                    try:
+                        return detect_debuff() is not None
+                    except (OSError, ScreenShotError, ValueError, cv2.error):
+                        return False
+
+                def classify_slot(key, frame):
+                    baseline = skill_references[key]
+                    if key == "seal":
+                        return classify_icon(frame, baseline, threshold)
+                    classifier = classify_pve_icon if key in PVE_SKILLS else classify_attack_icon
+                    return classifier(frame, baseline)
+
+                def read_rotation_slot(key):
+                    frame = cv2.cvtColor(np.asarray(capture.grab(skill_regions[key])), cv2.COLOR_BGRA2BGR)
+                    return classify_slot(key, frame)[0]
+
+                def check_rotation_attack(targets):
+                    reading = read_target(force=True)
+                    first = targets[0]
+                    if first in ("seal", *PVE_SKILLS):
+                        if not reading.alive:
+                            return False
+                    elif track_target and not target_grace.allows_attack(reading, time.monotonic()):
+                        return False
+                    try:
+                        if first == "holy_shield" and (not seal_active or read_rotation_slot("seal") is not False):
+                            return False
+                        return any(read_rotation_slot(key) is True for key in targets)
+                    except (OSError, ScreenShotError, ValueError, cv2.error):
+                        return False
+
                 def check_seal_action(expected):
                     if not dance_enabled() or not read_target(force=True).alive:
                         return False
@@ -202,6 +254,7 @@ class CombatWorker:
                         if protection is not None:
                             protection.observe(None)
                         policy.ready_since = policy.changed_since = None
+                        seal_active_since = None
                         for skill in attacks.skills.values():
                             skill.ready_since = skill.changed_since = None
                         attacks.clear_burst()
@@ -211,7 +264,8 @@ class CombatWorker:
                             target_monitor.next_sample = 0.0
                         if seal_monitor is not None:
                             seal_monitor.next_sample = 0.0
-                            dance.reset_observations()
+                            if dance is not None:
+                                dance.reset_observations()
                         poison_hit = None
                         cleanse.absent_since = None
                         now = time.monotonic()
@@ -229,7 +283,7 @@ class CombatWorker:
                     was_mana_locked = protection is not None and protection.mana_locked
                     if protection_enabled():
                         if protection is None:
-                            protection = ProtectionPolicy(protection_thresholds())
+                            protection = ProtectionPolicy(protection_thresholds(), mana_seal=role.mana_seal)
                         else:
                             protection.configure(protection_thresholds())
                         protection.observe(self._player_vitals)
@@ -238,12 +292,13 @@ class CombatWorker:
                     healing = protection is not None and protection.healing
                     mana_locked = protection is not None and protection.mana_locked
                     if was_mana_locked != mana_locked or (healing and not was_healing):
-                        dance.pending = None
-                        dance.reset_observations()
+                        if dance is not None:
+                            dance.pending = None
+                            dance.reset_observations()
+                            if was_mana_locked and not mana_locked:
+                                dance.restore_wisdom = True
                         next_wisdom_probe = 0.0
                         confirmed_seal = None
-                        if was_mana_locked and not mana_locked:
-                            dance.restore_wisdom = True
                         if seal_monitor is not None:
                             seal_monitor.next_sample = 0.0
                     potion_sent = False
@@ -307,8 +362,9 @@ class CombatWorker:
                     if requested != hammer_requested:
                         hammer_requested = requested
                         if requested:
-                            hammer_region = options.get("hammer_region") or infer_hammer_region(
-                                region, skill_regions.get("judgment"))
+                            hammer_region = options.get("hammer_region")
+                            if hammer_region is None and not uses_rotation:
+                                hammer_region = infer_hammer_region(skill_regions.get("seal"), skill_regions.get("judgment"))
                             try:
                                 if not region_on_screen(hammer_region, monitors):
                                     raise ValueError("请先定位愤怒之锤图标")
@@ -334,39 +390,56 @@ class CombatWorker:
                         for grab_region, crops in capture_plan:
                             image = cv2.cvtColor(np.asarray(capture.grab(grab_region)), cv2.COLOR_BGRA2BGR)
                             for key, crop in crops.items():
-                                frame, baseline = image[crop], skill_references[key]
+                                state, score = classify_slot(key, image[crop])
                                 if key == "seal":
-                                    ready, seal_score = classify_icon(frame, baseline, threshold)
+                                    ready, seal_score = state, score
                                 else:
-                                    states[key], scores[key] = classify_attack_icon(frame, baseline)
+                                    states[key], scores[key] = state, score
                         if hammer_icon is not None:
                             states["hammer"], scores["hammer"] = read_hammer() if hammer_allowed else (None, 0.0)
                         now = time.monotonic()
+                        if uses_rotation:
+                            if ready is False and target_reading.alive:
+                                if seal_active_since is None:
+                                    seal_active_since = now
+                            else:
+                                seal_active_since = None
+                            seal_active = seal_active_since is not None and now - seal_active_since >= SEAL_ACTIVE_STABILITY
+                            states["seal"] = ready if target_reading.alive else None
+                            if "holy_shield" in states and not seal_active:
+                                states["holy_shield"] = None
+                            if "consecration" in states and not target_reading.alive:
+                                states["consecration"] = None
                         attacks.observe(now, states)
                     if detector and now >= next_poison_capture:
                         next_poison_capture = now + POISON_SAMPLE_INTERVAL
-                        image = cv2.cvtColor(np.asarray(capture.grab(poison_region)), cv2.COLOR_BGRA2BGR)
-                        poison_hit = detector.find(image)
+                        poison_hit = detect_debuff()
                         if cleanse.observe(time.monotonic(), poison_hit):
                             self.events.put(("log", "V 后已配置的减益图标持续消失"))
                     now = time.monotonic()
-                    if (not wisdom_cast and cleanse.due(now, poison_hit) and not self.native.modifiers_down()
-                            and self.native.send("V", hwnd, self.cancel, require_ch9329=True)):
+                    cleanse_due = cleanse.due(now, poison_hit)
+                    if (not wisdom_cast and cleanse_due and not self.native.modifiers_down()
+                            and self.native.send("V", hwnd, self.cancel, require_ch9329=True, recheck=recheck_debuff)):
                         cleanse.sent(time.monotonic())
                         name = BUILTIN_ICONS.get(poison_hit.name, poison_hit.name)
-                        self.events.put(("monitor", f"{name} · CH9329 已发送 V · 累计 {cleanse.count} 次"))
+                        message = f"{name} · CH9329 已发送 V · 累计 {cleanse.count} 次"
+                        self.events.put(("monitor", message))
+                        self.events.put(("log", message))
                     elif detector and now-last_update >= 0.4:
                         status = "V 净化 · 未匹配减益"
                         if poison_hit is not None:
                             name = BUILTIN_ICONS.get(poison_hit.name, poison_hit.name)
-                            status = f"V 净化 · {name} · 等待复核"
+                            state = "已发送，等待复核"
+                            if cleanse_due:
+                                state = "等待松开修饰键" if self.native.modifiers_down() else "等待 V 发键"
+                            status = f"V 净化 · 已识别 {name} · {state}"
                         self.events.put(("monitor", status))
                     mining = self.mining_active is not None and self.mining_active()
-                    dance_on = dance_enabled() and not mana_locked
+                    dance_on = role.seal_dance and dance_enabled() and not mana_locked
                     if dance_on and target_reading.alive and seal_init_pending:
                         prepare_seal_monitor()
                     use_dance = dance_on and seal_monitor is not None and seal_configured
-                    if seal_monitor is not None:
+                    if seal_monitor is not None and dance is not None:
                         if not dance_on or not target_reading.alive:
                             seal_monitor.next_sample = 0.0
                             dance.reset_observations()
@@ -394,28 +467,36 @@ class CombatWorker:
                                 self.events.put(("log", f"圣印舞发送 {action.key} · 第 {dance.attempts} 次 · "
                                                  f"等待{SEAL_NAMES[action.destination]}圣印确认"))
                             waiting_for_seal = dance.reserves_attack(seal_monitor.reading, target_reading)
-                        elif not use_dance and not mana_locked and policy.step(now, ready, try_send=send_q):
+                        elif not uses_rotation and not use_dance and not mana_locked and policy.step(now, ready, try_send=send_q):
                             seal_sent = True
                             self.events.put(("log", "Q 已发送，等待圣印图标确认"))
-                        if not seal_sent and not waiting_for_seal and now >= policy.next_e:
+                        if not seal_sent and not waiting_for_seal and (uses_rotation or now >= policy.next_e):
                             targets = attacks.candidates(now, hammer_allowed=hammer_allowed)
                             if targets:
-                                key = {"sanction": SANCTION_KEY, "hammer": HAMMER_KEY}.get(targets[0], "E")
+                                key = ATTACK_KEYS.get(targets[0], "E")
                                 recheck = check_hammer if key == HAMMER_KEY else (check_target if track_target else None)
-                                if self._send_attack(key, hwnd, recheck):
+                                if uses_rotation and key != HAMMER_KEY:
+                                    recheck = lambda: check_rotation_attack(targets)
+                                sent = self._send_attack(key, hwnd, recheck, require_ch9329=uses_rotation)
+                                if sent:
                                     attacks.sent(time.monotonic(), targets)
                                     if key == SANCTION_KEY:
                                         sanction_count += 1
                                     elif key == HAMMER_KEY:
                                         hammer_count += 1
+                                    elif key == "Q":
+                                        policy.q_count += 1
+                                    elif targets[0] in rotation_counts:
+                                        rotation_counts[targets[0]] += 1
                                     else:
                                         policy.e_count += 1
                     if now - last_update >= 0.4:
-                        paused_keys = "Q/E/R/F" if hammer_icon is not None else "Q/E/R"
+                        extra_keys = "/4/1" if uses_rotation else ("/R" if role.sanction else "")
+                        paused_keys = "Q/E" + extra_keys + ("/F" if hammer_icon is not None else "")
                         activity = f"采矿中 · 暂停 {paused_keys}" if mining else "运行中"
                         if track_target:
                             grace_left = ceil(target_grace.remaining(now))
-                            target_note = target_reading.describe()
+                            target_note = target_reading.describe(attack_keys=paused_keys)
                             if not target_reading.alive and grace_left:
                                 label = "维持攻击" if target_ok else "友军保护"
                                 target_note = f"目标过渡 · {label} · 剩余 {grace_left} 秒"
@@ -423,13 +504,19 @@ class CombatWorker:
                         if protection_note:
                             activity = f"{activity} · {protection_note}"
                         hammer_status = f"  F {hammer_count}" if hammer_icon is not None else ""
-                        self.events.put(("state", f"{activity} · Q {policy.q_count}  E {policy.e_count}  "
-                                                  f"R {sanction_count}{hammer_status}  V {cleanse.count}"))
+                        sanction_status = f"  R {sanction_count}" if role.sanction else ""
+                        rotation_status = "".join(f"  {ATTACK_KEYS[skill]} {count}" for skill, count in rotation_counts.items()
+                                                  if skill in skill_regions)
+                        self.events.put(("state", f"{activity} · Q {policy.q_count}  E {policy.e_count}"
+                                                  f"{sanction_status}{rotation_status}{hammer_status}  V {cleanse.count}"))
                         labels = {True: "就绪", False: "冷却", None: "未知"}
-                        details = [f"圣印 {labels[ready]} {seal_score:.0%}"]
+                        details = [f"圣印 {labels[ready]} {seal_score:.0%}" if "seal" in skill_regions else "圣印 Q 待校验"]
                         for skill, state in states.items():
-                            label = "灰暗/不可用" if skill == "hammer" and state is False else labels[state]
-                            details.append(f"{ATTACK_SKILLS[skill][0]} {label} {scores[skill]:.0%}")
+                            if skill != "seal":
+                                label = "灰暗/不可用" if skill == "hammer" and state is False else labels[state]
+                                if skill == "holy_shield" and not seal_active:
+                                    label = "等待圣印"
+                                details.append(f"{role_skills[skill][0]} {label} {scores[skill]:.0%}")
                         detail = " · ".join(details)
                         if self.native.modifiers_down():
                             detail += " · 请松开 Ctrl/Shift/Alt/Win"

@@ -51,11 +51,14 @@ class CH9329Tests(unittest.TestCase):
         self.addCleanup(serial.stop)
         return port, factory
 
-    def test_top_row_one_uses_hid_usage_1e_and_releases(self):
-        port, _ = self.connect(INFO, ACK, ACK)
+    def test_top_row_one_and_four_use_keyboard_hid_and_release(self):
+        port, _ = self.connect(INFO, ACK, ACK, ACK, ACK)
         keyboard = CH9329Keyboard("COM3")
         self.assertTrue(keyboard.tap("1", threading.Event(), 0))
-        self.assertEqual(port.requests, [GET_INFO, bytes.fromhex("57 AB 00 02 08 00 00 1E 00 00 00 00 00 2A"), RELEASE])
+        self.assertTrue(keyboard.tap("4", threading.Event(), 0))
+        self.assertEqual(port.requests, [GET_INFO,
+                                         bytes.fromhex("57 AB 00 02 08 00 00 1E 00 00 00 00 00 2A"), RELEASE,
+                                         bytes.fromhex("57 AB 00 02 08 00 00 21 00 00 00 00 00 2D"), RELEASE])
 
     def test_auto_opens_the_ch343_on_either_pc(self):
         bluetooth = SimpleNamespace(device="COM5", vid=None, pid=None, description="Bluetooth")

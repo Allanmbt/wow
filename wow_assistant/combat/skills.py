@@ -10,16 +10,22 @@ E_SKILLS = {
 }
 ATTACK_SKILLS = {"sanction": ("制裁", 0.0, asset_path("sanction_ready.png")), **E_SKILLS}
 ATTACK_SKILLS["hammer"] = ("愤怒之锤", 0.0, asset_path("hammer_ready.png"))
-OPTIONAL_ATTACK_SKILLS = frozenset(("sanction", "hammer"))
+PVE_SKILLS = {
+    "consecration": ("奉献", 0.0, asset_path("consecration_ready.png")),
+    "holy_shield": ("神圣之盾", 10.0, asset_path("holy_shield_ready.png")),
+}
+OPTIONAL_ATTACK_SKILLS = frozenset(("sanction", "hammer", *PVE_SKILLS))
 SANCTION_KEY = "R"
 HAMMER_KEY = "F"
+ATTACK_KEYS = {"seal": "Q", "sanction": SANCTION_KEY, "hammer": HAMMER_KEY,
+               "consecration": "4", "holy_shield": "1"}
 HAMMER_THRESHOLD = 20
 HAMMER_UNAVAILABLE = asset_path("hammer_unavailable.png")
 
 
 def validate_skill_regions(regions, *, include_hammer=True):
     names = dict(seal="圣印（第2格）", strike="神圣打击（第1格）", judgment="审判（第4格）",
-                 sanction="制裁", hammer="愤怒之锤")
+                 sanction="制裁", hammer="愤怒之锤", consecration="奉献（第3格）", holy_shield="神圣之盾（第5格）")
     items = [(key, rect) for key, rect in regions.items() if rect and (include_hammer or key != "hammer")]
     for i, (key, a) in enumerate(items):
         for other, b in items[i+1:]:
@@ -87,6 +93,40 @@ def classify_attack_icon(frame, reference):
     gray = hsv[:, :, 1].mean() < ready_hsv[:, :, 1].mean() * 0.65
     dark = hsv[:, :, 2].mean() < ready_hsv[:, :, 2].mean() * 1.15
     return (False if gray and dark else None), score
+
+
+def classify_pve_icon(frame, reference):
+    """对齐截图边缘的小幅偏差，同时检查中心纹理以拦住倒计时。"""
+    import cv2
+
+    current, baseline = icon_image(frame), icon_image(reference)
+    detail = baseline[5:43, 5:43]
+    gray = cv2.cvtColor(current, cv2.COLOR_BGR2GRAY)
+    needle = cv2.cvtColor(detail, cv2.COLOR_BGR2GRAY)
+    if needle.std() < 3:
+        return None, 0.0
+    _, _, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(gray, needle, cv2.TM_CCOEFF_NORMED))
+    aligned = current[y:y+38, x:x+38]
+    score = _normalized_icon_similarity(aligned, detail)
+    center = slice(7, 31)
+    correlation = cv2.matchTemplate(gray[y+7:y+31, x+7:x+31], needle[center, center], cv2.TM_CCOEFF_NORMED)[0, 0]
+    return (True if score >= .94 and correlation >= .96 else None), score
+
+
+def infer_pve_skill_regions(seal, judgment):
+    if not seal or not judgment:
+        return {}
+    seal_center = seal["left"] + seal["width"] / 2
+    judgment_center = judgment["left"] + judgment["width"] / 2
+    step = (judgment_center - seal_center) / 2
+    height = round((seal["height"] + judgment["height"]) / 2)
+    if not (16 <= height <= 200 and .72 * height <= step <= 1.35 * height
+            and abs(seal["top"] - judgment["top"]) <= .20 * height):
+        return {}
+    width = round(min(step, (seal["width"] + judgment["width"]) / 2))
+    top = round((seal["top"] + judgment["top"]) / 2)
+    return {key: dict(left=round(center - width / 2), top=top, width=width, height=height)
+            for key, center in (("consecration", seal_center + step), ("holy_shield", judgment_center + step))}
 
 
 def infer_hammer_region(seal, judgment):

@@ -1,15 +1,27 @@
 """技能、目标框和圣印舞的校验入口。"""
 
-from ..combat.skills import ATTACK_SKILLS, TEMPLATE, HammerIcon, icon_image, validate_skill_regions
-from ..vision.poison import BUILTIN_ICONS, POISON_TEMPLATES, PoisonDetector, validate_debuff_icon
+from ..combat.roles import PVP, PVE
+from ..combat.skills import PVE_SKILLS, HammerIcon, classify_pve_icon, icon_image, validate_skill_regions
+from ..vision.poison import BUILTIN_ICONS, POISON_TEMPLATES, PoisonDetector, single_debuff_slot, validate_debuff_icon
 from ..vision.seal import SealDetector, setup_complete
 from ..vision.target import TargetFrameDetector, load_frame, saved_frame
 from .selection import select_screen_region
 
 
 class Calibration:
+    role = PVP
+    pve_seal_region = pve_seal_reference = None
+
+    @property
+    def active_seal(self):
+        return (self.pve_seal_region, self.pve_seal_reference) if self.role == PVE else (self.region, self.reference)
+
+    def calibration_regions(self):
+        regions = {key: self.e_regions.get(self.role.skill_config_key(key)) for key in self.role.attack_skills}
+        return dict(regions, seal=self.active_seal[0])
+
     def calibrate(self, key):
-        if self.selecting:
+        if self.selecting or (key != "seal" and key not in self.role.attack_skills):
             return
         self.stop()
         self.selecting = True
@@ -19,9 +31,10 @@ class Calibration:
         def selected(region, frame):
             try:
                 import cv2
-                regions = dict(seal=self.region, **self.e_regions)
+                regions = self.calibration_regions()
                 regions[key] = region
                 validate_skill_regions(regions, include_hammer=(key == "hammer"))
+                config_key = self.role.skill_config_key(key)
                 if not (16 <= region["width"] <= 200 and 16 <= region["height"] <= 200
                         and 0.65 <= region["width"] / region["height"] <= 1.5 and frame.std() >= 8):
                     raise ValueError("请仅框选一个完整技能图标（16～200 像素）")
@@ -33,17 +46,29 @@ class Calibration:
                     state, _ = HammerIcon().classify(frame)
                     if state is None:
                         raise ValueError("未确认愤怒之锤图标，请在灰暗或点亮且无倒计时时框选")
-                    if state is False:
-                        self.e_regions[key] = region
+                    if state is False or self.role == PVE:
+                        self.e_regions[config_key] = region
                         self.persist()
                         self.update_labels()
                         return
-                path = TEMPLATE if key == "seal" else ATTACK_SKILLS[key][2]
+                if key in PVE_SKILLS:
+                    import numpy as np
+
+                    reference = cv2.imdecode(np.frombuffer(PVE_SKILLS[key][2].read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+                    if classify_pve_icon(frame, reference)[0] is not True:
+                        raise ValueError("请框选中央技能栏上已就绪的完整图标，等待倒计时消失")
+                    self.e_regions[config_key] = region
+                    self.persist()
+                    self.update_labels()
+                    return
+                path = self.role.seal_template if key == "seal" else self.role.attack_skills[key][2]
                 ok, encoded = cv2.imencode(".png", frame)
                 if not ok:
                     raise ValueError("PNG 编码失败")
                 path.write_bytes(encoded.tobytes())
-                if key == "seal":
+                if key == "seal" and self.role == PVE:
+                    self.pve_seal_region, self.pve_seal_reference = region, frame
+                elif key == "seal":
                     self.region, self.reference = region, frame
                 else:
                     self.e_regions[key], self.e_references[key] = region, frame
@@ -57,7 +82,7 @@ class Calibration:
     def configure_debuffs(self):
         import base64
         import tkinter as tk
-        from tkinter import ttk
+        from tkinter import messagebox, ttk
 
         if self.selecting:
             return
@@ -77,8 +102,12 @@ class Calibration:
         list_frame = ttk.Frame(panel)
         list_frame.pack(fill="x")
         ttk.Style(dialog).configure("Debuff.Treeview", rowheight=34)
-        icons = ttk.Treeview(list_frame, show="tree", height=6, selectmode="none", style="Debuff.Treeview")
-        icons.column("#0", width=360, stretch=True)
+        icons = ttk.Treeview(list_frame, columns=("action",), show="tree headings", height=6,
+                             selectmode="browse", style="Debuff.Treeview")
+        icons.heading("#0", text="减益图标", anchor="w")
+        icons.heading("action", text="操作")
+        icons.column("#0", width=305, stretch=True)
+        icons.column("action", width=58, anchor="center", stretch=False)
         scroll = ttk.Scrollbar(list_frame, orient="vertical", command=icons.yview)
         icons.configure(yscrollcommand=scroll.set)
         icons.pack(side="left", fill="x", expand=True)
@@ -88,7 +117,11 @@ class Calibration:
 
         def refresh():
             region = self.poison_region
-            area.set(f"检测范围 {region['width']} × {region['height']} 像素" if region else "尚未校验整排减益栏")
+            if region:
+                expanded = " · 自动覆盖同排邻格" if single_debuff_slot(region) else ""
+                area.set(f"已校验 {region['width']} × {region['height']} 像素{expanded}")
+            else:
+                area.set("尚未校验整排减益栏")
             icons.delete(*icons.get_children())
             previews.clear()
             entries = [(BUILTIN_ICONS[path.stem], path.read_bytes()) for path in POISON_TEMPLATES]
@@ -97,7 +130,39 @@ class Calibration:
                 preview = tk.PhotoImage(master=dialog, data=base64.b64encode(png))
                 factor = max(1, (max(preview.width(), preview.height()) + 29)//30)
                 previews.append(preview.subsample(factor))
-                icons.insert("", "end", text=name, image=previews[-1])
+                action = "删除" if name in self.debuff_icons else ""
+                icons.insert("", "end", text=name, image=previews[-1], values=(action,))
+
+        def delete_icon(row):
+            if not row:
+                return
+            name = icons.item(row, "text")
+            if name not in self.debuff_icons:
+                return
+            if not messagebox.askyesno("删除减益图标", f"确定删除「{name}」？两个角色将同时停用此图标。",
+                                       parent=dialog):
+                return
+            self.stop()
+            self.status.set("减益配置已更新 · 待启动")
+            previous = self.debuff_icons
+            self.debuff_icons = previous.copy()
+            del self.debuff_icons[name]
+            try:
+                self.persist()
+            except OSError as exc:
+                self.debuff_icons = previous
+                self.status.set("已停止")
+                feedback.set(f"删除失败 · {exc}")
+                return
+            refresh()
+            feedback.set(f"已删除 {name}")
+
+        def click_action(event):
+            if icons.identify_column(event.x) == "#1":
+                delete_icon(icons.identify_row(event.y))
+                return "break"
+
+        icons.bind("<ButtonRelease-1>", click_action)
 
         def add_icon():
             name = entered_name.get().strip()
@@ -234,7 +299,7 @@ class Calibration:
                         lambda: setattr(self, "selecting", False), include_frame=True))
 
     def calibrate_seal_dance(self, key):
-        if self.selecting:
+        if self.selecting or not self.role.seal_dance:
             return
         bound = self.bound_window
         self.stop()

@@ -55,8 +55,9 @@ class _KeyAttempts:
 
 
 class ProtectionPolicy:
-    def __init__(self, thresholds=DEFAULT_THRESHOLDS):
+    def __init__(self, thresholds=DEFAULT_THRESHOLDS, *, mana_seal=True):
         self.thresholds = thresholds
+        self.mana_seal = mana_seal
         self.healing = self.mana_locked = False
         self.last_sample = None
         self.health_recovered = self.mana_recovered = self.potion_recovered = 0
@@ -90,6 +91,8 @@ class ProtectionPolicy:
                                  if self.healing and health > self.thresholds.health_recover else 0)
         if self.health_recovered >= 2:
             self.healing = False
+        if not self.mana_seal:
+            return
         if mana < self.thresholds.mana_start and not self.mana_locked:
             self.mana_locked = True
             self.wisdom_keys = _KeyAttempts()

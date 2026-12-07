@@ -44,19 +44,20 @@ class TargetReading:
             return 0 < current * 100 < maximum * percent
         return self.percent is not None and 0 < self.percent < percent
 
-    def describe(self):
+    def describe(self, *, attack_keys="Q/E/R"):
         if self.alive:
             prefix = {True: "战斗中", False: "已选中"}.get(self.engaged, "存活目标")
             if self.health:
                 current, maximum = self.health
                 return f"{prefix} · 目标血量 {100 * current / maximum:.1f}%"
             return f"{prefix} · 目标血量约 {self.percent}%"
-        return {
-            "dead": "目标已死亡 · Q/E/R 暂停",
-            "missing": "未见目标框 · Q/E/R 暂停",
-            "non_hostile": "目标名称栏非红底 · Q/E/R 暂停",
-            "unknown": "目标存活未确认 · Q/E/R 暂停",
+        reason = {
+            "dead": "目标已死亡",
+            "missing": "未见目标框",
+            "non_hostile": "目标名称栏非红底",
+            "unknown": "目标存活未确认",
         }[self.state]
+        return f"{reason} · {attack_keys} 暂停"
 
 
 MISSING = TargetReading("missing")
